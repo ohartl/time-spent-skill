@@ -1,0 +1,13 @@
+{
+  "name": "time-spent",
+  "description": "The time-spent skill for Claude Code",
+  "owner": { "name": "Oliver Hartl" },
+  "plugins": [
+    {
+      "name": "time-spent",
+      "source": "./",
+      "description": "Estimate the hours spent on a project from git commit timestamps and Claude Code session logs, with a per-day breakdown.",
+      "category": "productivity"
+    }
+  ]
+}

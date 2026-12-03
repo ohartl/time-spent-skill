@@ -1,0 +1,10 @@
+{
+  "name": "time-spent",
+  "version": "1.0.0",
+  "description": "Estimate the hours spent on a project from git commit timestamps and Claude Code session logs, with a per-day breakdown.",
+  "author": { "name": "Oliver Hartl" },
+  "homepage": "https://github.com/ohartl/time-spent-skill",
+  "repository": "https://github.com/ohartl/time-spent-skill",
+  "license": "MIT",
+  "keywords": ["time-tracking", "timesheet", "git", "effort", "hours"]
+}
