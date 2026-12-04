@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Estimate time spent on a project from git commits and Claude Code session logs.
+"""Estimate time spent on a project from git commits and AI agent session logs.
+
+Agent logs read: Claude Code, OpenAI Codex and GitHub Copilot (CLI and VS Code
+agent sessions, which share ~/.copilot).
 
 Timestamps are grouped into work sessions: a gap longer than the idle limit
 starts a new session. Each session counts from its first to its last
@@ -73,24 +76,94 @@ def claude_dirs(repo, include_subdirs):
     return [d for d in dirs if os.path.isdir(d)]
 
 
+def iso_ts(value):
+    try:
+        return dt.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (AttributeError, ValueError):
+        return None
+
+
+def read_jsonl(path):
+    with open(path, errors="ignore") as fh:
+        for line in fh:
+            try:
+                j = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(j, dict):
+                yield j
+
+
 def claude_times(dirs):
+    """User messages and tool results in Claude Code session logs."""
     ts = []
     for d in dirs:
         for f in glob.glob(os.path.join(d, "*.jsonl")):
-            with open(f, errors="ignore") as fh:
-                for line in fh:
-                    try:
-                        j = json.loads(line)
-                    except ValueError:
-                        continue
-                    if j.get("type") != "user" or "timestamp" not in j:
-                        continue
-                    try:
-                        t = dt.datetime.fromisoformat(j["timestamp"].replace("Z", "+00:00"))
-                    except ValueError:
-                        continue
-                    ts.append(t.timestamp())
-    return sorted(ts)
+            for j in read_jsonl(f):
+                if j.get("type") != "user":
+                    continue
+                t = iso_ts(j.get("timestamp"))
+                if t is not None:
+                    ts.append(t)
+    return sorted(ts), len(dirs), "folder(s)"
+
+
+def cwd_matcher(repo, include_subdirs):
+    repo = os.path.normpath(repo)
+
+    def match(cwd):
+        if not isinstance(cwd, str) or not cwd:
+            return False
+        cwd = os.path.normpath(cwd)
+        return cwd == repo or (include_subdirs and cwd.startswith(repo.rstrip(os.sep) + os.sep))
+    return match
+
+
+def agent_home(env, default):
+    return os.path.expanduser(os.environ.get(env) or default)
+
+
+def codex_times(match):
+    """All events of Codex sessions (rollout files) whose working directory matches."""
+    base = os.path.join(agent_home("CODEX_HOME", "~/.codex"), "sessions")
+    ts, n = [], 0
+    for f in glob.glob(os.path.join(base, "**", "rollout-*.jsonl"), recursive=True):
+        events = read_jsonl(f)
+        meta = next(events, None)
+        if not meta or meta.get("type") != "session_meta":
+            continue
+        if not match((meta.get("payload") or {}).get("cwd")):
+            continue
+        n += 1
+        for j in events:
+            t = iso_ts(j.get("timestamp"))
+            if t is not None:
+                ts.append(t)
+    return sorted(ts), n, "session(s)"
+
+
+def copilot_times(match):
+    """All events of GitHub Copilot sessions while their working directory matches.
+
+    A resumed session can continue in another directory, so the directory is
+    tracked per event from the session.start and session.resume events.
+    """
+    base = os.path.join(agent_home("COPILOT_HOME", "~/.copilot"), "session-state")
+    ts, n = [], 0
+    for f in glob.glob(os.path.join(base, "*", "events.jsonl")):
+        active, used = False, False
+        for j in read_jsonl(f):
+            if j.get("type") in ("session.start", "session.resume"):
+                ctx = (j.get("data") or {}).get("context") or {}
+                active = match(ctx.get("cwd"))
+            if not active:
+                continue
+            t = iso_ts(j.get("timestamp"))
+            if t is not None:
+                ts.append(t)
+                used = True
+        n += used
+    return sorted(ts), n, "session(s)"
 
 
 def date_arg(value):
@@ -110,7 +183,7 @@ def main():
     p.add_argument("--author", help="only count commits whose author name/email contains this")
     p.add_argument("--include-bots", action="store_true")
     p.add_argument("--include-subdirs", action="store_true",
-                   help="also count Claude logs of sessions started in subdirectories")
+                   help="also count agent sessions started in subdirectories")
     p.add_argument("--no-days", action="store_true", help="omit the per-day breakdown")
     a = p.parse_args()
 
@@ -123,16 +196,31 @@ def main():
     repo = os.path.abspath(a.repo)
     print(f"Project: {repo}\n")
 
-    dirs = claude_dirs(repo, a.include_subdirs)
-    cts = window(claude_times(dirs))
-    if cts:
-        first = dt.datetime.fromtimestamp(cts[0])
-        last = dt.datetime.fromtimestamp(cts[-1])
-        print(f"Claude Code logs ({len(dirs)} folder(s)), {first:%Y-%m-%d %H:%M} to {last:%Y-%m-%d %H:%M}")
-        summarize("  primary   ", cts, 30, 10, not a.no_days)
-        summarize("  lenient   ", cts, 60, 10, False)
+    match = cwd_matcher(repo, a.include_subdirs)
+    sources = [
+        ("Claude Code", claude_times(claude_dirs(repo, a.include_subdirs))),
+        ("Codex", codex_times(match)),
+        ("GitHub Copilot", copilot_times(match)),
+    ]
+    found = [(name, window(ts), n, unit) for name, (ts, n, unit) in sources]
+    found = [f for f in found if f[1]]
+    if found:
+        ats = sorted(t for _, ts, _, _ in found for t in ts)
+        first = dt.datetime.fromtimestamp(ats[0])
+        last = dt.datetime.fromtimestamp(ats[-1])
+        print(f"Agent session logs, {first:%Y-%m-%d %H:%M} to {last:%Y-%m-%d %H:%M}")
+        for name, ts, n, unit in found:
+            print(f"  {name}: {len(ts)} events from {n} {unit}")
+        if len(found) > 1:
+            print("  Combined into one timeline, so overlapping use of several agents counts once:")
+        summarize("  primary   ", ats, 30, 10, not a.no_days)
+        summarize("  lenient   ", ats, 60, 10, False)
+        if len(found) > 1:
+            print("  Per agent (primary):")
+            for name, ts, _, _ in found:
+                summarize(f"    {name:<12}", ts, 30, 10, False)
     else:
-        print("Claude Code logs: none found")
+        print("Agent session logs: none found (Claude Code, Codex, GitHub Copilot)")
     print()
 
     gts = git_times(repo, a.include_bots, a.author)

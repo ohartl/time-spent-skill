@@ -1,0 +1,5 @@
+{
+  "name": "time-spent",
+  "version": "1.0.0",
+  "description": "Estimate the hours spent on a project from git commit timestamps and AI agent session logs (Claude Code, Codex, GitHub Copilot), with a per-day breakdown."
+}
